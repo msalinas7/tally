@@ -1,5 +1,6 @@
+import { useState } from 'react'
 import { PieChart, Pie, Cell, ResponsiveContainer, Tooltip } from 'recharts'
-import { BUCKET_COLORS } from '../../lib/v2status/aggregations'
+import { BUCKET_COLORS, PIPELINE_SUB_STATUSES } from '../../lib/v2status/aggregations'
 
 const BUCKET_ORDER  = ['Complete', 'In QA', 'In development', 'Needs attention', 'Not started']
 const BUCKET_LABELS = {
@@ -22,7 +23,8 @@ function CustomTooltip({ active, payload }) {
   )
 }
 
-export default function OverallProgressCard({ pct, complete, total, buckets = {} }) {
+export default function OverallProgressCard({ pct, complete, total, buckets = {}, subStatuses = {} }) {
+  const [subOpen, setSubOpen] = useState(false)
   const segments = BUCKET_ORDER
     .map((key) => ({ name: key, value: buckets[key] ?? 0, total }))
     .filter((s) => s.value > 0)
@@ -86,27 +88,69 @@ export default function OverallProgressCard({ pct, complete, total, buckets = {}
                 const count = buckets[key] ?? 0
                 if (count === 0) return null
                 const segPct = total ? Math.round((count / total) * 100) : 0
+                const isInDev = key === 'In development'
+
+                // Sub-status rows shown under "In development"
+                const subRows = isInDev
+                  ? PIPELINE_SUB_STATUSES.filter((s) => (subStatuses[s.key] ?? 0) > 0)
+                  : []
+
                 return (
-                  <div key={key} className="flex items-center gap-3">
-                    {/* Color swatch */}
-                    <span
-                      className="w-2.5 h-2.5 rounded-sm shrink-0"
-                      style={{ background: BUCKET_COLORS[key] }}
-                    />
-                    {/* Label */}
-                    <span className="text-xs text-slate-600 flex-1 leading-none">
-                      {BUCKET_LABELS[key]}
-                    </span>
-                    {/* Mini bar */}
-                    <div className="w-20 h-1.5 rounded-full bg-slate-100 overflow-hidden shrink-0">
-                      <div
-                        className="h-full rounded-full"
-                        style={{ width: `${segPct}%`, background: BUCKET_COLORS[key] }}
+                  <div key={key}>
+                    <div
+                      className={`flex items-center gap-3 ${isInDev && subRows.length > 0 ? 'cursor-pointer select-none' : ''}`}
+                      onClick={isInDev && subRows.length > 0 ? () => setSubOpen((o) => !o) : undefined}
+                    >
+                      {/* Color swatch */}
+                      <span
+                        className="w-2.5 h-2.5 rounded-sm shrink-0"
+                        style={{ background: BUCKET_COLORS[key] }}
                       />
+                      {/* Label */}
+                      <span className="text-xs text-slate-600 flex-1 leading-none flex items-center gap-1">
+                        {BUCKET_LABELS[key]}
+                        {isInDev && subRows.length > 0 && (
+                          <svg
+                            className="w-3 h-3 text-slate-400 transition-transform"
+                            style={{ transform: subOpen ? 'rotate(180deg)' : 'rotate(0deg)' }}
+                            viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5"
+                          >
+                            <path strokeLinecap="round" strokeLinejoin="round" d="M19 9l-7 7-7-7" />
+                          </svg>
+                        )}
+                      </span>
+                      {/* Mini bar */}
+                      <div className="w-20 h-1.5 rounded-full bg-slate-100 overflow-hidden shrink-0">
+                        <div
+                          className="h-full rounded-full"
+                          style={{ width: `${segPct}%`, background: BUCKET_COLORS[key] }}
+                        />
+                      </div>
+                      {/* Count + pct */}
+                      <span className="text-xs tabular-nums text-slate-400 w-5 text-right shrink-0">{count}</span>
+                      <span className="text-xs tabular-nums font-medium text-slate-600 w-8 text-right shrink-0">{segPct}%</span>
                     </div>
-                    {/* Count + pct */}
-                    <span className="text-xs tabular-nums text-slate-400 w-5 text-right shrink-0">{count}</span>
-                    <span className="text-xs tabular-nums font-medium text-slate-600 w-8 text-right shrink-0">{segPct}%</span>
+
+                    {/* Grey sub-rows for pipeline stages — collapsible */}
+                    {isInDev && subRows.length > 0 && subOpen && (
+                      <div className="mt-1 ml-5 space-y-1">
+                        {subRows.map(({ key: sKey, label }) => {
+                          const sCount = subStatuses[sKey] ?? 0
+                          const sPct = total ? Math.round((sCount / total) * 100) : 0
+                          return (
+                            <div key={sKey} className="flex items-center gap-3">
+                              <span className="w-1.5 h-1.5 rounded-full bg-slate-300 shrink-0" />
+                              <span className="text-[11px] text-slate-400 flex-1 leading-none">{label}</span>
+                              <div className="w-20 h-1 rounded-full bg-slate-100 overflow-hidden shrink-0">
+                                <div className="h-full rounded-full bg-slate-300" style={{ width: `${sPct}%` }} />
+                              </div>
+                              <span className="text-[11px] tabular-nums text-slate-400 w-5 text-right shrink-0">{sCount}</span>
+                              <span className="text-[11px] tabular-nums text-slate-400 w-8 text-right shrink-0">{sPct}%</span>
+                            </div>
+                          )
+                        })}
+                      </div>
+                    )}
                   </div>
                 )
               })}

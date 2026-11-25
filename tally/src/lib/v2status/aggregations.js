@@ -82,16 +82,27 @@ export const BUCKET_COLORS = {
  * @param {import('../queries/v2status').Task[]} tasks
  * @returns {{ pct: number, complete: number, total: number, buckets: Record<string,number> }}
  */
+// Sub-statuses shown as grey breakdown rows under "In progress"
+export const PIPELINE_SUB_STATUSES = [
+  { key: 'In Code Review',  label: 'In Code Review' },
+  { key: 'Ready For QA',    label: 'RFQA'           },
+  { key: 'QA Rejected',     label: 'QA Rejected'    },
+]
+
 export function computeProgress(tasks) {
   const total = tasks.length
-  if (total === 0) return { pct: 0, complete: 0, total: 0, buckets: {} }
+  if (total === 0) return { pct: 0, complete: 0, total: 0, buckets: {}, subStatuses: {} }
   const buckets = {}
+  const subStatuses = {}
   for (const t of tasks) {
     const b = getStatusBucket(t.status)
     buckets[b] = (buckets[b] ?? 0) + 1
+    if (PIPELINE_SUB_STATUSES.some((s) => s.key === t.status)) {
+      subStatuses[t.status] = (subStatuses[t.status] ?? 0) + 1
+    }
   }
   const complete = buckets['Complete'] ?? 0
-  return { pct: Math.round((complete / total) * 100), complete, total, buckets }
+  return { pct: Math.round((complete / total) * 100), complete, total, buckets, subStatuses }
 }
 
 /**
