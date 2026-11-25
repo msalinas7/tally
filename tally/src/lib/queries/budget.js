@@ -3,7 +3,7 @@ import { supabase } from '../supabase'
 export async function fetchReleases() {
   return supabase
     .from('releases')
-    .select('id, version_name')
+    .select('id, version_name, start_date, planned_delivery_date')
     .order('id', { ascending: true })
 }
 

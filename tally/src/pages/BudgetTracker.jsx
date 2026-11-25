@@ -4,8 +4,8 @@ import { setSelectedReleaseId, setSelectedEngineer } from '../store/filtersSlice
 
 const ENGINEERS = ['Renan', 'Elkerton', 'Guilherme']
 import {
-  BarChart, Bar, XAxis, YAxis, CartesianGrid,
-  Tooltip, Legend, ResponsiveContainer
+  LineChart, Line, XAxis, YAxis, CartesianGrid,
+  Tooltip, Legend, ResponsiveContainer, ReferenceLine
 } from 'recharts'
 import {
   fetchReleases,
@@ -26,12 +26,35 @@ const fmt = (n) =>
 const fmtHrs = (n) => (n == null ? '—' : `${Number(n).toFixed(1)} h`)
 const burnPct = (actual, budget) => (budget > 0 ? Math.round((actual / budget) * 100) : 0)
 
-// Which roles are tracked via task events vs pm_hours
+// Which roles are tracked via task events vs daily burn vs pm_hours
 const DEV_ROLES = ['developer', 'mobile', 'fullstack', 'backend', 'frontend']
 // Use resource name (the role title) — the `role` column is redundant and often null
 const isDevRole = (resource) => {
   const r = (resource ?? '').toLowerCase()
   return DEV_ROLES.some((k) => r.includes(k)) && !r.includes('qa')
+}
+
+// Fixed overhead roles — burn hours daily regardless of task events
+const FIXED_ROLE_PATTERNS = ['product manager', 'project manager', 'qa engineer', 'ui/ux', 'uiux', 'ux engineer', 'ux designer']
+const isFixedRole = (resource) => {
+  const r = (resource ?? '').toLowerCase()
+  return FIXED_ROLE_PATTERNS.some((k) => r.includes(k))
+}
+
+// Count Mon–Fri working days between two dates (inclusive)
+function countWorkingDays(start, end) {
+  if (!start || !end || start > end) return 0
+  let count = 0
+  const cur = new Date(start)
+  cur.setHours(0, 0, 0, 0)
+  const to = new Date(end)
+  to.setHours(0, 0, 0, 0)
+  while (cur <= to) {
+    const d = cur.getDay()
+    if (d !== 0 && d !== 6) count++
+    cur.setDate(cur.getDate() + 1)
+  }
+  return count
 }
 
 export default function BudgetTracker() {
@@ -147,20 +170,37 @@ export default function BudgetTracker() {
     actualByName[name].cost  += Number(row.actual_cost  ?? 0)
   }
 
+  // Compute daily burn context from release dates
+  const today = new Date(); today.setHours(0, 0, 0, 0)
+  const releaseStart = currentRelease?.start_date ? new Date(currentRelease.start_date + 'T00:00:00') : null
+  const releaseEnd   = currentRelease?.planned_delivery_date ? new Date(currentRelease.planned_delivery_date + 'T00:00:00') : null
+  const totalReleaseDays  = releaseStart && releaseEnd ? countWorkingDays(releaseStart, releaseEnd) : 0
+  const elapsedReleaseDays = releaseStart ? countWorkingDays(releaseStart, today < releaseStart ? releaseStart : today) : 0
+
   // Merge with baseline
   const mergedFromBaseline = baseline.map((row) => {
     let actualHours = 0
     let actualCost  = 0
+    let source      = 'pm_hours'
+    let dailyHoursRate = null
 
     if (isDevRole(row.resource)) {
       // Dev hours roll up through the junction table into this role row
       actualHours = actualByBaselineId[row.id]?.hours ?? 0
       actualCost  = actualHours * Number(row.hourly_rate)
+      source      = 'task_events'
+    } else if (isFixedRole(row.resource)) {
+      // Fixed overhead roles: auto-accrue hours daily based on elapsed working days
+      dailyHoursRate = totalReleaseDays > 0 ? Number(row.allocated_hours) / totalReleaseDays : 0
+      actualHours    = parseFloat((dailyHoursRate * elapsedReleaseDays).toFixed(2))
+      actualCost     = actualHours * Number(row.hourly_rate)
+      source         = 'daily_burn'
     } else {
-      // PM/QA/UX: hours come directly from pm_hours by resource name
+      // Other non-dev roles: manual pm_hours entries
       const actual = actualByName[row.resource]
       actualHours  = actual?.hours ?? 0
       actualCost   = actual?.cost  ?? 0
+      source       = 'pm_hours'
     }
 
     return {
@@ -169,7 +209,10 @@ export default function BudgetTracker() {
       actualCost,
       variance: Number(row.budgeted_cost) - actualCost,
       burn: burnPct(actualCost, row.budgeted_cost),
-      source: isDevRole(row.resource) ? 'task_events' : 'pm_hours',
+      source,
+      dailyHoursRate,
+      elapsedReleaseDays,
+      totalReleaseDays,
     }
   })
 
@@ -225,10 +268,56 @@ export default function BudgetTracker() {
   const allMilestones = [...new Set(visibleDevHours.map((r) => r.milestone_name).filter(Boolean))].sort()
   const allEpics = [...new Set(visibleDevHours.map((r) => r.epic_name).filter(Boolean))].sort()
 
-  const chartData = merged.filter(r => !r.unbudgeted).map((r) => ({
-    name: r.resource.split(' ')[0],
-    Budgeted: Number(r.budgeted_cost),
-    Actual: r.actualCost,
+  // Build weekly time-series per role for carousel charts
+  function buildRoleSeries(row) {
+    if (!releaseStart || row.unbudgeted) return []
+    const seriesEnd = releaseEnd && today < releaseEnd ? today : (releaseEnd ?? today)
+    const totalDays = totalReleaseDays
+    const totalBudget = Number(row.budgeted_cost)
+
+    // Weekly checkpoints from release start to seriesEnd
+    const checkpoints = []
+    const cur = new Date(releaseStart)
+    while (cur <= seriesEnd) {
+      checkpoints.push(new Date(cur))
+      cur.setDate(cur.getDate() + 7)
+    }
+    if (!checkpoints.length || checkpoints[checkpoints.length - 1] < seriesEnd) {
+      checkpoints.push(new Date(seriesEnd))
+    }
+
+    // PIDs that belong to this baseline row (for dev roles)
+    const rolePids = new Set(engineerRoles.filter((er) => er.baseline_id === row.id).map((er) => er.people_id))
+
+    return checkpoints.map((weekEnd) => {
+      const elapsed = countWorkingDays(releaseStart, weekEnd)
+      const projected = totalDays > 0 ? Math.round((elapsed / totalDays) * totalBudget) : 0
+
+      let actual = 0
+      if (row.source === 'daily_burn') {
+        actual = totalDays > 0 ? Math.round((elapsed / totalDays) * totalBudget) : 0
+      } else if (row.source === 'task_events') {
+        const hrs = devHours
+          .filter((h) => rolePids.has(h.assigned_to_id) && h.in_progress_at && new Date(h.in_progress_at) <= weekEnd)
+          .reduce((s, h) => s + Number(h.hours_logged ?? 0), 0)
+        actual = Math.round(hrs * Number(row.hourly_rate))
+      } else {
+        actual = pmHours
+          .filter((h) => h.resource === row.resource && h.week_ending && new Date(h.week_ending) <= weekEnd)
+          .reduce((s, h) => s + Number(h.actual_cost ?? 0), 0)
+      }
+
+      return {
+        label: weekEnd.toLocaleDateString('en-US', { month: 'short', day: 'numeric' }),
+        Projected: projected,
+        Actual: actual,
+      }
+    })
+  }
+
+  const chartRoles = merged.filter((r) => !r.unbudgeted).map((r) => ({
+    ...r,
+    series: buildRoleSeries(r),
   }))
 
   return (
@@ -292,7 +381,7 @@ export default function BudgetTracker() {
       ) : tab === 'overview' ? (
         <Overview
           merged={merged}
-          chartData={chartData}
+          chartRoles={chartRoles}
           totalBudget={totalBudget}
           totalActual={totalActual}
           totalVariance={totalVariance}
@@ -349,7 +438,11 @@ function BurnBar({ pct }) {
 }
 
 /* ── Overview tab ── */
-function Overview({ merged, chartData, totalBudget, totalActual, totalVariance, totalBurn, releaseName, engineerHoursByBaseline }) {
+function Overview({ merged, chartRoles, totalBudget, totalActual, totalVariance, totalBurn, releaseName, engineerHoursByBaseline }) {
+  const [carouselIdx, setCarouselIdx] = useState(0)
+  const roles = chartRoles ?? []
+  const activeRole = roles[carouselIdx] ?? null
+
   return (
     <>
       <div className="grid grid-cols-4 gap-4 mb-8">
@@ -359,20 +452,68 @@ function Overview({ merged, chartData, totalBudget, totalActual, totalVariance, 
         <SummaryCard label="Burn %" value={`${totalBurn}%`} sub="of total budget" warn={totalBurn >= 90} />
       </div>
 
-      {chartData.length > 0 && (
+      {roles.length > 0 && (
         <div className="bg-white rounded-lg border border-slate-200 p-5 mb-6">
-          <p className="text-sm font-medium text-slate-700 mb-4">Budget vs. Actual by Resource</p>
-          <ResponsiveContainer width="100%" height={260}>
-            <BarChart data={chartData} barCategoryGap="30%">
-              <CartesianGrid strokeDasharray="3 3" stroke="#f1f5f9" />
-              <XAxis dataKey="name" tick={{ fontSize: 12 }} />
-              <YAxis tickFormatter={(v) => `$${(v / 1000).toFixed(0)}k`} tick={{ fontSize: 12 }} />
-              <Tooltip formatter={(v) => fmt(v)} />
-              <Legend />
-              <Bar dataKey="Budgeted" fill="#00406C" radius={[4, 4, 0, 0]} />
-              <Bar dataKey="Actual" fill="#29ABE0" radius={[4, 4, 0, 0]} />
-            </BarChart>
-          </ResponsiveContainer>
+          {/* Carousel header */}
+          <div className="flex items-center justify-between mb-1">
+            <div>
+              <p className="text-sm font-semibold text-slate-800">{activeRole?.resource}</p>
+              <p className="text-xs text-slate-400 mt-0.5">
+                Projected vs. actual spend over release timeline
+              </p>
+            </div>
+            <div className="flex items-center gap-2">
+              <button
+                onClick={() => setCarouselIdx((i) => (i - 1 + roles.length) % roles.length)}
+                className="rounded-md border border-slate-200 px-2.5 py-1 text-slate-500 hover:bg-slate-50 text-sm"
+              >‹</button>
+              <span className="text-xs text-slate-400 tabular-nums">{carouselIdx + 1} / {roles.length}</span>
+              <button
+                onClick={() => setCarouselIdx((i) => (i + 1) % roles.length)}
+                className="rounded-md border border-slate-200 px-2.5 py-1 text-slate-500 hover:bg-slate-50 text-sm"
+              >›</button>
+            </div>
+          </div>
+
+          {/* Role stat chips */}
+          <div className="flex gap-4 mb-4 mt-2">
+            <span className="text-xs text-slate-500">Budgeted <span className="font-semibold text-slate-700">{fmt(activeRole?.budgeted_cost)}</span></span>
+            <span className="text-slate-200">|</span>
+            <span className="text-xs text-slate-500">Actual <span className="font-semibold text-slate-700">{fmt(activeRole?.actualCost)}</span></span>
+            <span className="text-slate-200">|</span>
+            <span className={`text-xs font-semibold ${(activeRole?.burn ?? 0) >= 90 ? 'text-red-500' : 'text-[#8CC63F]'}`}>{activeRole?.burn ?? 0}% burned</span>
+          </div>
+
+          {/* Line chart */}
+          {activeRole?.series?.length > 0 ? (
+            <ResponsiveContainer width="100%" height={240}>
+              <LineChart data={activeRole.series} margin={{ top: 4, right: 8, left: 0, bottom: 0 }}>
+                <CartesianGrid strokeDasharray="3 3" stroke="#f1f5f9" />
+                <XAxis dataKey="label" tick={{ fontSize: 10 }} interval="preserveStartEnd" />
+                <YAxis tickFormatter={(v) => `$${(v / 1000).toFixed(0)}k`} tick={{ fontSize: 11 }} width={48} />
+                <Tooltip formatter={(v) => fmt(v)} />
+                <Legend iconType="circle" iconSize={8} wrapperStyle={{ fontSize: 11 }} />
+                <ReferenceLine y={Number(activeRole.budgeted_cost)} stroke="#00406C" strokeDasharray="4 2" strokeWidth={1} label={{ value: 'Budget', position: 'right', fontSize: 10, fill: '#00406C' }} />
+                <Line type="monotone" dataKey="Projected" stroke="#CBD5E1" strokeWidth={1.5} strokeDasharray="4 2" dot={false} />
+                <Line type="monotone" dataKey="Actual" stroke="#29ABE0" strokeWidth={2} dot={false} activeDot={{ r: 4 }} />
+              </LineChart>
+            </ResponsiveContainer>
+          ) : (
+            <div className="h-40 flex items-center justify-center text-xs text-slate-400">
+              No timeline data — set a release start date in Release Register.
+            </div>
+          )}
+
+          {/* Dot indicators */}
+          <div className="flex justify-center gap-1.5 mt-3">
+            {roles.map((_, i) => (
+              <button
+                key={i}
+                onClick={() => setCarouselIdx(i)}
+                className={`w-1.5 h-1.5 rounded-full transition-colors ${i === carouselIdx ? 'bg-[#00406C]' : 'bg-slate-200'}`}
+              />
+            ))}
+          </div>
         </div>
       )}
 
@@ -413,9 +554,11 @@ function Overview({ merged, chartData, totalBudget, totalActual, totalVariance, 
                         <span className={`inline-flex items-center rounded-full px-2 py-0.5 text-xs font-medium ${
                           row.source === 'task_events'
                             ? 'bg-[#29ABE0]/10 text-[#29ABE0]'
+                            : row.source === 'daily_burn'
+                            ? 'bg-[#8CC63F]/10 text-[#5a8c20]'
                             : 'bg-slate-100 text-slate-600'
                         }`}>
-                          {row.source === 'task_events' ? 'Dev Hours' : 'PM Hours'}
+                          {row.source === 'task_events' ? 'Dev Hours' : row.source === 'daily_burn' ? 'Daily Burn' : 'PM Hours'}
                         </span>
                       </td>
                       <td className="px-4 py-3 text-slate-700">{row.allocated_hours != null ? fmtHrs(row.allocated_hours) : '—'}</td>
