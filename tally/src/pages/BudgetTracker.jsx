@@ -19,6 +19,9 @@ import {
   fetchEngineerRoles,
   insertEngineerRole,
   deleteEngineerRole,
+  isDevRole,
+  isFixedRole,
+  countWorkingDays,
 } from '../lib/queries/budget'
 
 const fmt = (n) =>
@@ -26,36 +29,7 @@ const fmt = (n) =>
 const fmtHrs = (n) => (n == null ? '—' : `${Number(n).toFixed(1)} h`)
 const burnPct = (actual, budget) => (budget > 0 ? Math.round((actual / budget) * 100) : 0)
 
-// Which roles are tracked via task events vs daily burn vs pm_hours
-const DEV_ROLES = ['developer', 'mobile', 'fullstack', 'backend', 'frontend']
-// Use resource name (the role title) — the `role` column is redundant and often null
-const isDevRole = (resource) => {
-  const r = (resource ?? '').toLowerCase()
-  return DEV_ROLES.some((k) => r.includes(k)) && !r.includes('qa')
-}
-
-// Fixed overhead roles — burn hours daily regardless of task events
-const FIXED_ROLE_PATTERNS = ['product manager', 'project manager', 'qa engineer', 'ui/ux', 'uiux', 'ux engineer', 'ux designer']
-const isFixedRole = (resource) => {
-  const r = (resource ?? '').toLowerCase()
-  return FIXED_ROLE_PATTERNS.some((k) => r.includes(k))
-}
-
-// Count Mon–Fri working days between two dates (inclusive)
-function countWorkingDays(start, end) {
-  if (!start || !end || start > end) return 0
-  let count = 0
-  const cur = new Date(start)
-  cur.setHours(0, 0, 0, 0)
-  const to = new Date(end)
-  to.setHours(0, 0, 0, 0)
-  while (cur <= to) {
-    const d = cur.getDay()
-    if (d !== 0 && d !== 6) count++
-    cur.setDate(cur.getDate() + 1)
-  }
-  return count
-}
+// isDevRole, isFixedRole, countWorkingDays are imported from budget.js
 
 export default function BudgetTracker() {
   const dispatch = useDispatch()
@@ -120,20 +94,47 @@ export default function BudgetTracker() {
     ? devHours.filter((r) => (r.resource ?? '').toLowerCase().includes(selectedEngineer.toLowerCase()))
     : devHours
 
-  // ── Build people_id → baseline_id map from junction table ─────────────────
+  // ── Build people_id → baseline_id map ───────────────────────────────────────
+  // Priority 1: explicit junction-table assignments (budget_engineer_roles)
+  // Priority 2: people_id set directly on a dev baseline row
+  // Priority 3: match person.role to baseline resource name (auto, no setup needed)
   const peopleToBaseline = {}
+
   for (const er of engineerRoles) {
     peopleToBaseline[er.people_id] = er.baseline_id
   }
+  for (const row of baseline) {
+    if (isDevRole(row.resource) && row.people_id != null && peopleToBaseline[row.people_id] == null) {
+      peopleToBaseline[row.people_id] = row.id
+    }
+  }
+
+  // Priority 3: role-name matching — person.role vs baseline.resource
+  const devBaselineRows = baseline.filter((r) => isDevRole(r.resource))
+  for (const person of people) {
+    if (person.id == null || peopleToBaseline[person.id] != null) continue
+    const personRole = (person.role ?? '').toLowerCase().trim()
+    if (!personRole) continue
+    // Try exact match first, then substring match
+    const match =
+      devBaselineRows.find((r) => r.resource.toLowerCase() === personRole) ??
+      devBaselineRows.find((r) => {
+        const res = r.resource.toLowerCase()
+        return res.includes(personRole) || personRole.includes(res)
+      })
+    if (match) peopleToBaseline[person.id] = match.id
+  }
 
   // ── Accumulate actual dev hours by baseline row id ────────────────────────
-  // Engineers assigned via budget_engineer_roles roll into their role's budget row.
+  // Engineers assigned via budget_engineer_roles (or via people_id on baseline)
+  // roll into their role's budget row.
   // Engineers with hours but no assignment appear as unbudgeted rows below.
   const actualByBaselineId = {}   // key: budget_baseline.id
   const actualByName       = {}   // key: resource name (PM/QA from pm_hours)
   const unassignedActual   = {}   // engineers with hours but no role assignment
 
   // Per-engineer hours breakdown: baseline_id → { [peopleId]: { name, hours } }
+  // Seed from junction table first …
   const engineerHoursByBaseline = {}
   for (const er of engineerRoles) {
     if (!engineerHoursByBaseline[er.baseline_id]) engineerHoursByBaseline[er.baseline_id] = {}
@@ -141,6 +142,26 @@ export default function BudgetTracker() {
       name: er.people?.name ?? 'Unknown',
       hours: 0,
     }
+  }
+  // … then seed from people_id fallback (avoid overwriting junction entries)
+  for (const row of baseline) {
+    if (!isDevRole(row.resource) || row.people_id == null) continue
+    if (engineerHoursByBaseline[row.id]?.[row.people_id] != null) continue
+    if (!engineerHoursByBaseline[row.id]) engineerHoursByBaseline[row.id] = {}
+    const person = people.find((p) => p.id === row.people_id)
+    engineerHoursByBaseline[row.id][row.people_id] = {
+      name: person?.name ?? row.resource,
+      hours: 0,
+    }
+  }
+  // … then seed from role-matched people (priority 3)
+  for (const person of people) {
+    if (person.id == null) continue
+    const bId = peopleToBaseline[person.id]
+    if (bId == null) continue
+    if (!engineerHoursByBaseline[bId]) engineerHoursByBaseline[bId] = {}
+    if (engineerHoursByBaseline[bId][person.id] != null) continue
+    engineerHoursByBaseline[bId][person.id] = { name: person.name ?? 'Unknown', hours: 0 }
   }
 
   for (const row of visibleDevHours) {
@@ -354,9 +375,10 @@ export default function BudgetTracker() {
       {/* Tabs */}
       <div className="flex gap-1 mb-6 border-b border-slate-200">
         {[
-          { key: 'overview', label: 'Overview' },
-          { key: 'milestone', label: 'By Milestone & Epic' },
-          { key: 'baseline', label: 'Baseline Maintenance' },
+          { key: 'overview',   label: 'Overview' },
+          { key: 'milestone',  label: 'By Milestone & Epic' },
+          { key: 'breakdown',  label: 'By Engineer & Role' },
+          { key: 'baseline',   label: 'Baseline Maintenance' },
         ].map((t) => (
           <button
             key={t.key}
@@ -399,6 +421,13 @@ export default function BudgetTracker() {
           filterEpic={filterEpic}
           setFilterEpic={setFilterEpic}
           baseline={baseline}
+        />
+      ) : tab === 'breakdown' ? (
+        <BreakdownTab
+          merged={merged}
+          engineerRoles={engineerRoles}
+          engineerHoursByBaseline={engineerHoursByBaseline}
+          people={people}
         />
       ) : (
         <BaselineMaintenance
@@ -849,8 +878,7 @@ function BaselineMaintenance({ baseline, people, engineerRoles, selectedRelease,
                 <tr key={row.id} className="hover:bg-slate-50">
                   <td className="px-4 py-3 font-medium text-slate-900">{row.resource}</td>
                   <td className="px-3 py-2">
-                    {isDevRole(row.resource) ? (
-                      <div className="flex flex-wrap gap-1 items-center">
+                    <div className="flex flex-wrap gap-1 items-center">
                         {(engsByBaselineId[row.id] ?? []).map((er) => (
                           <span key={er.id} className="inline-flex items-center gap-1 rounded-full bg-[#29ABE0]/10 border border-[#29ABE0]/20 px-2 py-0.5 text-xs text-[#29ABE0]">
                             {(er.people?.name ?? '').split(' ')[0]}
@@ -880,9 +908,6 @@ function BaselineMaintenance({ baseline, people, engineerRoles, selectedRelease,
                           >+</button>
                         )}
                       </div>
-                    ) : (
-                      <span className="text-xs text-slate-300">—</span>
-                    )}
                   </td>
                   <td className="px-4 py-3 text-slate-700">${Number(row.hourly_rate).toFixed(2)}</td>
                   <td className="px-4 py-3 text-slate-700">{fmtHrs(row.allocated_hours)}</td>
@@ -900,6 +925,256 @@ function BaselineMaintenance({ baseline, people, engineerRoles, selectedRelease,
           )}
         </tbody>
       </table>
+    </div>
+  )
+}
+
+/* ── By Engineer & Role tab ── */
+const AVATAR_COLORS = ['#00406C', '#29ABE0', '#8CC63F', '#7C3AED', '#DB2777', '#D97706']
+function avatarColor(name = '') {
+  let h = 0
+  for (let i = 0; i < name.length; i++) h = name.charCodeAt(i) + ((h << 5) - h)
+  return AVATAR_COLORS[Math.abs(h) % AVATAR_COLORS.length]
+}
+
+function BreakdownBurnBar({ actual, budget }) {
+  const pct = budget > 0 ? Math.min(Math.round((actual / budget) * 100), 150) : 0
+  const color = pct >= 100 ? 'bg-red-500' : pct >= 75 ? 'bg-amber-400' : 'bg-[#8CC63F]'
+  return (
+    <div className="flex items-center gap-2 min-w-[120px]">
+      <div className="flex-1 h-1.5 bg-slate-100 rounded-full overflow-hidden">
+        <div className={`h-full rounded-full ${color}`} style={{ width: `${Math.min(pct, 100)}%` }} />
+      </div>
+      <span className={`text-xs tabular-nums w-9 text-right font-medium ${pct >= 100 ? 'text-red-600' : 'text-slate-600'}`}>{pct}%</span>
+    </div>
+  )
+}
+
+function BreakdownTab({ merged, engineerRoles, engineerHoursByBaseline, people }) {
+  // ── Build per-person rows ─────────────────────────────────────────────────
+  const personMap = {}   // peopleId → { name, assignments: [{ role, source, hours, cost, allocatedHours, allocatedCost, rate }] }
+
+  // Dev roles — hours come from engineerHoursByBaseline
+  for (const [bIdStr, personsMap] of Object.entries(engineerHoursByBaseline)) {
+    const bId = Number(bIdStr)
+    const baseRow = merged.find((r) => r.id === bId)
+    if (!baseRow) continue
+    const rate = Number(baseRow.hourly_rate)
+    const peopleCount = Object.keys(personsMap).length || 1
+    const allocPerPerson = Number(baseRow.allocated_hours) / peopleCount
+
+    for (const [pidStr, { name, hours }] of Object.entries(personsMap)) {
+      const pid = Number(pidStr)
+      if (!personMap[pid]) personMap[pid] = { name, assignments: [] }
+      personMap[pid].assignments.push({
+        role: baseRow.resource,
+        source: 'task_events',
+        hours,
+        cost: hours * rate,
+        allocatedHours: allocPerPerson,
+        allocatedCost: allocPerPerson * rate,
+        rate,
+      })
+    }
+  }
+
+  // Fixed & PM roles — distribute accrued hours evenly among assigned people
+  for (const row of merged.filter((r) => r.source !== 'task_events' && !r.unbudgeted)) {
+    const assigned = engineerRoles.filter((er) => er.baseline_id === row.id)
+    if (!assigned.length) continue
+    const n = assigned.length
+    const rate = Number(row.hourly_rate)
+    const shareHours = row.actualHours / n
+    const shareAlloc = Number(row.allocated_hours) / n
+
+    for (const er of assigned) {
+      const person = people.find((p) => p.id === er.people_id)
+      const name = person?.name ?? er.people?.name ?? 'Unknown'
+      const pid = er.people_id
+      if (!personMap[pid]) personMap[pid] = { name, assignments: [] }
+      personMap[pid].assignments.push({
+        role: row.resource,
+        source: row.source,
+        hours: shareHours,
+        cost: shareHours * rate,
+        allocatedHours: shareAlloc,
+        allocatedCost: shareAlloc * rate,
+        rate,
+      })
+    }
+  }
+
+  const personRows = Object.entries(personMap)
+    .map(([pid, { name, assignments }]) => ({
+      pid: Number(pid),
+      name,
+      assignments,
+      totalHours:    assignments.reduce((s, a) => s + a.hours, 0),
+      totalCost:     assignments.reduce((s, a) => s + a.cost, 0),
+      totalAllocHrs: assignments.reduce((s, a) => s + a.allocatedHours, 0),
+      totalAllocCost:assignments.reduce((s, a) => s + a.allocatedCost, 0),
+    }))
+    .sort((a, b) => b.totalCost - a.totalCost)
+
+  // ── Role rows ─────────────────────────────────────────────────────────────
+  const roleRows = merged
+    .filter((r) => !r.unbudgeted)
+    .map((r) => ({
+      ...r,
+      assigned: engineerRoles.filter((er) => er.baseline_id === r.id),
+    }))
+
+  return (
+    <div className="space-y-10">
+
+      {/* ── By Engineer ── */}
+      <section>
+        <h2 className="text-sm font-semibold uppercase tracking-wide text-slate-500 mb-4">By Engineer</h2>
+        <div className="rounded-xl border border-slate-200 bg-white overflow-hidden shadow-sm">
+          <table className="w-full text-sm">
+            <thead>
+              <tr className="border-b border-slate-100 bg-slate-50 text-xs font-semibold uppercase tracking-wide text-slate-500">
+                <th className="px-5 py-3 text-left">Person</th>
+                <th className="px-4 py-3 text-left">Role(s)</th>
+                <th className="px-4 py-3 text-right">Hours Logged</th>
+                <th className="px-4 py-3 text-right">Actual Cost</th>
+                <th className="px-4 py-3 text-right">Allocated</th>
+                <th className="px-4 py-3 text-left">Burn</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-100">
+              {personRows.length === 0 ? (
+                <tr><td colSpan={6} className="px-5 py-10 text-center text-sm text-slate-400">No assignments yet — assign people in Baseline Maintenance.</td></tr>
+              ) : personRows.map((p) => {
+                const initials = p.name.split(' ').map((w) => w[0]).slice(0, 2).join('')
+                const color = avatarColor(p.name)
+                return (
+                  <tr key={p.pid} className="hover:bg-slate-50">
+                    <td className="px-5 py-3">
+                      <div className="flex items-center gap-3">
+                        <div className="w-8 h-8 rounded-full flex items-center justify-center text-xs font-bold text-white shrink-0"
+                          style={{ backgroundColor: color }}>
+                          {initials}
+                        </div>
+                        <span className="font-medium text-slate-900">{p.name}</span>
+                      </div>
+                    </td>
+                    <td className="px-4 py-3">
+                      <div className="flex flex-wrap gap-1">
+                        {p.assignments.map((a, i) => (
+                          <span key={i} className="rounded-full bg-slate-100 px-2 py-0.5 text-xs text-slate-600">{a.role}</span>
+                        ))}
+                      </div>
+                    </td>
+                    <td className="px-4 py-3 text-right tabular-nums text-slate-700">{p.totalHours.toFixed(1)} h</td>
+                    <td className="px-4 py-3 text-right tabular-nums font-medium text-slate-900">{fmt(p.totalCost)}</td>
+                    <td className="px-4 py-3 text-right tabular-nums text-slate-500">{fmt(p.totalAllocCost)}</td>
+                    <td className="px-4 py-3">
+                      <BreakdownBurnBar actual={p.totalCost} budget={p.totalAllocCost} />
+                    </td>
+                  </tr>
+                )
+              })}
+            </tbody>
+            {personRows.length > 0 && (
+              <tfoot>
+                <tr className="border-t-2 border-slate-200 bg-slate-50 font-semibold text-sm">
+                  <td className="px-5 py-3 text-slate-700" colSpan={2}>Total</td>
+                  <td className="px-4 py-3 text-right tabular-nums text-slate-700">
+                    {personRows.reduce((s, p) => s + p.totalHours, 0).toFixed(1)} h
+                  </td>
+                  <td className="px-4 py-3 text-right tabular-nums text-slate-900">
+                    {fmt(personRows.reduce((s, p) => s + p.totalCost, 0))}
+                  </td>
+                  <td className="px-4 py-3 text-right tabular-nums text-slate-500">
+                    {fmt(personRows.reduce((s, p) => s + p.totalAllocCost, 0))}
+                  </td>
+                  <td className="px-4 py-3">
+                    <BreakdownBurnBar
+                      actual={personRows.reduce((s, p) => s + p.totalCost, 0)}
+                      budget={personRows.reduce((s, p) => s + p.totalAllocCost, 0)}
+                    />
+                  </td>
+                </tr>
+              </tfoot>
+            )}
+          </table>
+        </div>
+      </section>
+
+      {/* ── By Role ── */}
+      <section>
+        <h2 className="text-sm font-semibold uppercase tracking-wide text-slate-500 mb-4">By Role</h2>
+        <div className="rounded-xl border border-slate-200 bg-white overflow-hidden shadow-sm">
+          <table className="w-full text-sm">
+            <thead>
+              <tr className="border-b border-slate-100 bg-slate-50 text-xs font-semibold uppercase tracking-wide text-slate-500">
+                <th className="px-5 py-3 text-left">Role</th>
+                <th className="px-4 py-3 text-left">People</th>
+                <th className="px-4 py-3 text-left">Source</th>
+                <th className="px-4 py-3 text-right">Hours Logged</th>
+                <th className="px-4 py-3 text-right">Actual Cost</th>
+                <th className="px-4 py-3 text-right">Budget</th>
+                <th className="px-4 py-3 text-left">Burn</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-100">
+              {roleRows.map((row) => (
+                <tr key={row.id} className="hover:bg-slate-50">
+                  <td className="px-5 py-3 font-medium text-slate-900">{row.resource}</td>
+                  <td className="px-4 py-3">
+                    <div className="flex flex-wrap gap-1">
+                      {row.assigned.length === 0
+                        ? <span className="text-xs text-slate-300">—</span>
+                        : row.assigned.map((er) => (
+                            <span key={er.id} className="inline-flex items-center rounded-full bg-[#29ABE0]/10 border border-[#29ABE0]/20 px-2 py-0.5 text-xs text-[#29ABE0]">
+                              {(er.people?.name ?? '').split(' ')[0]}
+                            </span>
+                          ))}
+                    </div>
+                  </td>
+                  <td className="px-4 py-3">
+                    <span className={`rounded-full px-2 py-0.5 text-xs font-medium ${
+                      row.source === 'task_events' ? 'bg-purple-50 text-purple-700' :
+                      row.source === 'daily_burn'  ? 'bg-blue-50 text-blue-700' :
+                      'bg-slate-100 text-slate-500'
+                    }`}>
+                      {row.source === 'task_events' ? 'Task hours' : row.source === 'daily_burn' ? 'Daily burn' : 'Manual'}
+                    </span>
+                  </td>
+                  <td className="px-4 py-3 text-right tabular-nums text-slate-700">{row.actualHours.toFixed(1)} h</td>
+                  <td className="px-4 py-3 text-right tabular-nums font-medium text-slate-900">{fmt(row.actualCost)}</td>
+                  <td className="px-4 py-3 text-right tabular-nums text-slate-500">{fmt(row.budgeted_cost)}</td>
+                  <td className="px-4 py-3">
+                    <BreakdownBurnBar actual={row.actualCost} budget={Number(row.budgeted_cost)} />
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+            <tfoot>
+              <tr className="border-t-2 border-slate-200 bg-slate-50 font-semibold text-sm">
+                <td className="px-5 py-3 text-slate-700" colSpan={3}>Total</td>
+                <td className="px-4 py-3 text-right tabular-nums text-slate-700">
+                  {roleRows.reduce((s, r) => s + r.actualHours, 0).toFixed(1)} h
+                </td>
+                <td className="px-4 py-3 text-right tabular-nums text-slate-900">
+                  {fmt(roleRows.reduce((s, r) => s + r.actualCost, 0))}
+                </td>
+                <td className="px-4 py-3 text-right tabular-nums text-slate-500">
+                  {fmt(roleRows.reduce((s, r) => s + Number(r.budgeted_cost), 0))}
+                </td>
+                <td className="px-4 py-3">
+                  <BreakdownBurnBar
+                    actual={roleRows.reduce((s, r) => s + r.actualCost, 0)}
+                    budget={roleRows.reduce((s, r) => s + Number(r.budgeted_cost), 0)}
+                  />
+                </td>
+              </tr>
+            </tfoot>
+          </table>
+        </div>
+      </section>
+
     </div>
   )
 }

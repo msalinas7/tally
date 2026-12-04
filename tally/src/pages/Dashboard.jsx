@@ -3,7 +3,7 @@ import { useDispatch, useSelector } from 'react-redux'
 import { setSelectedReleaseId } from '../store/filtersSlice'
 import { fetchTaskEvents, fetchTasksByVersion, computeCompletedTasks, averageDays } from '../lib/queries/delivery'
 import { fetchReleasesWithProject } from '../lib/queries/releases'
-import { fetchBudgetBaseline, fetchDevHours, fetchPmHours, fetchEngineerRoles, computeBudgetMerge } from '../lib/queries/budget'
+import { fetchBudgetBaseline, fetchDevHours, fetchPmHours, fetchEngineerRoles, fetchPeople, computeBudgetMerge } from '../lib/queries/budget'
 import InfoTooltip from '../components/InfoTooltip'
 import TaskDrawer from '../components/TaskDrawer'
 
@@ -101,6 +101,7 @@ export default function Dashboard() {
   const [devHours, setDevHours] = useState([])
   const [pmHours, setPmHours] = useState([])
   const [engineerRoles, setEngineerRoles] = useState([])
+  const [people, setPeople] = useState([])
 
   // Drawer
   const [drawer, setDrawer] = useState({ open: false, title: '', taskIds: [], accent: '' })
@@ -109,10 +110,12 @@ export default function Dashboard() {
   useEffect(() => {
     async function load() {
       try {
-        const [{ data: rel, error: re }, events] = await Promise.all([
+        const [{ data: rel, error: re }, events, { data: ppl }] = await Promise.all([
           fetchReleasesWithProject(),
           fetchTaskEvents(),
+          fetchPeople(),
         ])
+        setPeople(ppl ?? [])
         if (re) throw new Error(re.message)
 
         const relList = rel ?? []
@@ -218,6 +221,7 @@ export default function Dashboard() {
     pmHours,
     engineerRoles,
     release: selectedRelease,
+    people,
   })
 
   // Release on-time check (for selected release card)

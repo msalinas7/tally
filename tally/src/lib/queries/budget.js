@@ -38,17 +38,38 @@ export function countWorkingDays(start, end) {
  *
  * Returns { totalBudget, totalActual, burnPct, rows }
  */
-export function computeBudgetMerge({ baseline, devHours, pmHours, engineerRoles, release }) {
+export function computeBudgetMerge({ baseline, devHours, pmHours, engineerRoles, release, people = [] }) {
   const today = new Date(); today.setHours(0, 0, 0, 0)
   const releaseStart = release?.start_date ? new Date(release.start_date + 'T00:00:00') : null
   const releaseEnd   = release?.planned_delivery_date ? new Date(release.planned_delivery_date + 'T00:00:00') : null
   const totalReleaseDays   = releaseStart && releaseEnd ? countWorkingDays(releaseStart, releaseEnd) : 0
   const elapsedReleaseDays = releaseStart ? countWorkingDays(releaseStart, today < releaseStart ? releaseStart : today) : 0
 
-  // Build people_id → baseline_id map from junction table
+  // Build people_id → baseline_id map
+  // Priority 1: explicit junction-table assignments
+  // Priority 2: people_id set directly on a dev baseline row (auto-fallback)
   const peopleToBaseline = {}
   for (const er of (engineerRoles ?? [])) {
     peopleToBaseline[er.people_id] = er.baseline_id
+  }
+  for (const row of (baseline ?? [])) {
+    if (isDevRole(row.resource) && row.people_id != null && peopleToBaseline[row.people_id] == null) {
+      peopleToBaseline[row.people_id] = row.id
+    }
+  }
+  // Priority 3: match person.role to baseline resource name
+  const devBaselineRows = (baseline ?? []).filter((r) => isDevRole(r.resource))
+  for (const person of people) {
+    if (person.id == null || peopleToBaseline[person.id] != null) continue
+    const personRole = (person.role ?? '').toLowerCase().trim()
+    if (!personRole) continue
+    const match =
+      devBaselineRows.find((r) => r.resource.toLowerCase() === personRole) ??
+      devBaselineRows.find((r) => {
+        const res = r.resource.toLowerCase()
+        return res.includes(personRole) || personRole.includes(res)
+      })
+    if (match) peopleToBaseline[person.id] = match.id
   }
 
   // Accumulate dev hours by baseline_id
