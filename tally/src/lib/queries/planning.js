@@ -33,6 +33,10 @@ export async function insertHolidayPTO(row) {
   return supabase.from('holidays_pto').insert([row]).select().single()
 }
 
+export async function insertHolidayPTOBatch(rows) {
+  return supabase.from('holidays_pto').insert(rows).select()
+}
+
 export async function deleteHolidayPTO(id) {
   return supabase.from('holidays_pto').delete().eq('id', id)
 }

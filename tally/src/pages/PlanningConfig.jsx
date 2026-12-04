@@ -5,9 +5,23 @@ import {
   fetchProjectSettings,
   upsertProjectSettings,
   fetchHolidaysPTO,
-  insertHolidayPTO,
+  insertHolidayPTOBatch,
   deleteHolidayPTO,
 } from '../lib/queries/planning'
+
+/** Returns every Mon–Fri date string (YYYY-MM-DD) between start and end inclusive */
+function eachWorkingDay(from, to) {
+  const days = []
+  const cur = new Date(from + 'T00:00:00')
+  const end = new Date(to   + 'T00:00:00')
+  while (cur <= end) {
+    if (cur.getDay() >= 1 && cur.getDay() <= 5) {
+      days.push(cur.toISOString().slice(0, 10))
+    }
+    cur.setDate(cur.getDate() + 1)
+  }
+  return days
+}
 
 const DAY_LABELS = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun']
 const DAY_VALUES = [1, 2, 3, 4, 5, 6, 7]
@@ -230,7 +244,7 @@ function ProjectSettingsForm({ releaseId }) {
 
 // ── Holidays / PTO table ─────────────────────────────────────────────────────
 
-const EMPTY_ENTRY = { date: '', kind: 'holiday', name: '', people_id: '', notes: '' }
+const EMPTY_ENTRY = { date_from: '', date_to: '', kind: 'holiday', name: '', people_id: '', notes: '' }
 
 function HolidaysPTOSection({ releaseId, people }) {
   const [entries, setEntries] = useState([])
@@ -245,18 +259,26 @@ function HolidaysPTOSection({ releaseId, people }) {
 
   useEffect(() => { load() }, [releaseId])
 
+  // Preview: working days in the selected span
+  const effectiveTo = form.date_to || form.date_from
+  const previewDays = form.date_from && effectiveTo
+    ? eachWorkingDay(form.date_from, effectiveTo)
+    : []
+
   const handleAdd = async () => {
-    if (!form.date || !form.name) { alert('Date and name are required.'); return }
+    if (!form.date_from || !form.name) { alert('Start date and name are required.'); return }
+    const days = eachWorkingDay(form.date_from, effectiveTo)
+    if (!days.length) { alert('No working days found in the selected range.'); return }
     setSaving(true)
-    const payload = {
-      date:       form.date,
+    const rows = days.map((date) => ({
+      date,
       kind:       form.kind,
       name:       form.name,
       notes:      form.notes || null,
       people_id:  form.kind === 'pto' && form.people_id ? Number(form.people_id) : null,
       release_id: releaseId ? Number(releaseId) : null,
-    }
-    const { error } = await insertHolidayPTO(payload)
+    }))
+    const { error } = await insertHolidayPTOBatch(rows)
     setSaving(false)
     if (error) { alert(error.message); return }
     setForm(EMPTY_ENTRY)
@@ -285,15 +307,39 @@ function HolidaysPTOSection({ releaseId, people }) {
 
       {adding && (
         <div className="mb-4 rounded-lg border border-slate-200 bg-slate-50 p-4 space-y-3">
+
+          {/* Date span */}
           <div className="grid grid-cols-2 gap-3">
-            <Field label="Date">
+            <Field label="Start Date">
               <input
                 type="date"
-                value={form.date}
-                onChange={(e) => setForm((f) => ({ ...f, date: e.target.value }))}
+                value={form.date_from}
+                onChange={(e) => setForm((f) => ({ ...f, date_from: e.target.value }))}
                 className="w-full rounded-md border border-slate-200 px-3 py-1.5 text-sm focus:outline-none focus:ring-1 focus:ring-[#00406C]"
               />
             </Field>
+            <Field label="End Date" hint="Leave blank for a single day">
+              <input
+                type="date"
+                value={form.date_to}
+                min={form.date_from || undefined}
+                onChange={(e) => setForm((f) => ({ ...f, date_to: e.target.value }))}
+                className="w-full rounded-md border border-slate-200 px-3 py-1.5 text-sm focus:outline-none focus:ring-1 focus:ring-[#00406C]"
+              />
+            </Field>
+          </div>
+
+          {/* Working-day preview */}
+          {previewDays.length > 0 && (
+            <p className="text-xs text-slate-500">
+              <span className="font-semibold text-[#00406C]">{previewDays.length}</span> working day{previewDays.length !== 1 ? 's' : ''} will be registered
+              {previewDays.length <= 5 && (
+                <span className="text-slate-400"> ({previewDays.map((d) => new Date(d + 'T00:00:00').toLocaleDateString('en-US', { weekday: 'short', month: 'short', day: 'numeric' })).join(', ')})</span>
+              )}
+            </p>
+          )}
+
+          <div className="grid grid-cols-2 gap-3">
             <Field label="Type">
               <select
                 value={form.kind}
@@ -304,6 +350,20 @@ function HolidaysPTOSection({ releaseId, people }) {
                 <option value="pto">PTO (individual)</option>
               </select>
             </Field>
+            {form.kind === 'pto' ? (
+              <Field label="Engineer">
+                <select
+                  value={form.people_id}
+                  onChange={(e) => setForm((f) => ({ ...f, people_id: e.target.value }))}
+                  className="w-full rounded-md border border-slate-200 bg-white px-3 py-1.5 text-sm focus:outline-none focus:ring-1 focus:ring-[#00406C]"
+                >
+                  <option value="">Select engineer…</option>
+                  {people.map((p) => (
+                    <option key={p.id} value={p.id}>{p.name}</option>
+                  ))}
+                </select>
+              </Field>
+            ) : <div />}
           </div>
 
           <Field label="Name">
@@ -311,25 +371,10 @@ function HolidaysPTOSection({ releaseId, people }) {
               type="text"
               value={form.name}
               onChange={(e) => setForm((f) => ({ ...f, name: e.target.value }))}
-              placeholder="e.g. Christmas Day, Elkerton PTO"
+              placeholder="e.g. Christmas Week, Renan PTO"
               className="w-full rounded-md border border-slate-200 px-3 py-1.5 text-sm focus:outline-none focus:ring-1 focus:ring-[#00406C]"
             />
           </Field>
-
-          {form.kind === 'pto' && (
-            <Field label="Engineer">
-              <select
-                value={form.people_id}
-                onChange={(e) => setForm((f) => ({ ...f, people_id: e.target.value }))}
-                className="w-full rounded-md border border-slate-200 bg-white px-3 py-1.5 text-sm focus:outline-none focus:ring-1 focus:ring-[#00406C]"
-              >
-                <option value="">Select engineer…</option>
-                {people.map((p) => (
-                  <option key={p.id} value={p.id}>{p.name}</option>
-                ))}
-              </select>
-            </Field>
-          )}
 
           <Field label="Notes (optional)">
             <input
@@ -343,10 +388,10 @@ function HolidaysPTOSection({ releaseId, people }) {
           <button
             type="button"
             onClick={handleAdd}
-            disabled={saving}
+            disabled={saving || previewDays.length === 0}
             className="rounded-md bg-[#00406C] px-4 py-2 text-sm font-medium text-white hover:bg-[#003358] disabled:opacity-50"
           >
-            {saving ? 'Saving…' : 'Add Entry'}
+            {saving ? 'Saving…' : `Add ${previewDays.length > 1 ? `${previewDays.length} Days` : 'Entry'}`}
           </button>
         </div>
       )}
