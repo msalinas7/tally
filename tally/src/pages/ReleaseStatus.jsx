@@ -7,9 +7,9 @@ const ADMIN_EMAIL = 'maria.salinas@puzzle.tech'
 
 const ENGINEERS = ['Renan', 'Elkerton', 'Guilherme']
 import { getBacklogTasks, getProductVersionList } from '../lib/queries/v2status'
-import { groupByMilestone, computeProgress } from '../lib/v2status/aggregations'
-import OverallProgressCard from '../components/v2status/OverallProgressCard'
+import { groupByMilestone, groupByEngineer, computeProgress } from '../lib/v2status/aggregations'
 import FeatureProgressCards from '../components/v2status/FeatureProgressCards'
+import DevProgressCards from '../components/v2status/DevProgressCards'
 import MilestoneTaskPanel from '../components/v2status/MilestoneTaskPanel'
 
 const REFRESH_INTERVAL_MS = 60_000
@@ -95,6 +95,8 @@ export default function ReleaseStatus() {
 
   const overall = computeProgress(visibleTasks)
   const featureGroups = groupByMilestone(visibleTasks)
+  // Always computed from ALL tasks so every engineer is visible even when one is filtered
+  const engineerGroups = groupByEngineer(tasks)
 
   return (
     <div className="space-y-6">
@@ -185,7 +187,13 @@ export default function ReleaseStatus() {
       {/* ── Content ── */}
       {visibleTasks.length > 0 && (
         <>
-          <OverallProgressCard {...overall} />
+          {/* ── Overall + By Developer carousel ── */}
+          <DevProgressCards
+            overall={overall}
+            groups={engineerGroups}
+            selectedEngineer={selectedEngineer}
+            onSelect={(eng) => dispatch(setSelectedEngineer(eng))}
+          />
 
           <div>
             <p className="mb-3 text-sm font-semibold uppercase tracking-wide text-slate-500">

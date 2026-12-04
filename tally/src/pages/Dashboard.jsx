@@ -3,7 +3,7 @@ import { useDispatch, useSelector } from 'react-redux'
 import { setSelectedReleaseId } from '../store/filtersSlice'
 import { fetchTaskEvents, fetchTasksByVersion, computeCompletedTasks, averageDays } from '../lib/queries/delivery'
 import { fetchReleasesWithProject } from '../lib/queries/releases'
-import { fetchBudgetBaseline, fetchDevHours } from '../lib/queries/budget'
+import { fetchBudgetBaseline, fetchDevHours, fetchPmHours, fetchEngineerRoles, computeBudgetMerge } from '../lib/queries/budget'
 import InfoTooltip from '../components/InfoTooltip'
 import TaskDrawer from '../components/TaskDrawer'
 
@@ -99,6 +99,8 @@ export default function Dashboard() {
   const [allVersionTasks, setAllVersionTasks] = useState([])
   const [baseline, setBaseline] = useState([])
   const [devHours, setDevHours] = useState([])
+  const [pmHours, setPmHours] = useState([])
+  const [engineerRoles, setEngineerRoles] = useState([])
 
   // Drawer
   const [drawer, setDrawer] = useState({ open: false, title: '', taskIds: [], accent: '' })
@@ -140,14 +142,22 @@ export default function Dashboard() {
     async function loadBudget() {
       setBudgetLoading(true)
       try {
-        const [{ data: b }, { data: w }, versionTasks] = await Promise.all([
+        const [{ data: b }, { data: w }, { data: pm }, versionTasks] = await Promise.all([
           fetchBudgetBaseline(selected.id),
           fetchDevHours(selected.version_name ?? null),
+          fetchPmHours(selected.id),
           fetchTasksByVersion(selected.version_name ?? null),
         ])
-        setBaseline(b ?? [])
+        const bData = b ?? []
+        setBaseline(bData)
         setDevHours(w ?? [])
+        setPmHours(pm ?? [])
         setAllVersionTasks(versionTasks)
+
+        // Fetch engineer→role assignments for this release's baseline rows
+        const bIds = bData.map((r) => r.id)
+        const { data: er } = await fetchEngineerRoles(bIds)
+        setEngineerRoles(er ?? [])
       } catch (e) {
         setError(e.message)
       } finally {
@@ -201,14 +211,14 @@ export default function Dashboard() {
     .filter((t) => !allTaskIdsWithEvents.has(t.id) || tasksWithNotStartedEvent.has(t.id))
     .map((t) => t.id)
 
-  // Budget burn for selected release — actual hours from dev_hours_by_epic view
-  const releaseBudget = baseline.reduce((s, r) => s + Number(r.budgeted_cost ?? 0), 0)
-  const releaseActual = baseline.reduce((acc, row) => {
-    const devRows = devHours.filter((w) => w.resource === row.resource)
-    const actualHours = devRows.reduce((s, w) => s + Number(w.hours_logged ?? 0), 0)
-    return acc + actualHours * Number(row.hourly_rate ?? 0)
-  }, 0)
-  const burnPct = releaseBudget > 0 ? Math.round((releaseActual / releaseBudget) * 100) : null
+  // Budget burn — same three-way merge as Budget Tracker tab
+  const { totalBudget: releaseBudget, totalActual: releaseActual, burnPct } = computeBudgetMerge({
+    baseline,
+    devHours,
+    pmHours,
+    engineerRoles,
+    release: selectedRelease,
+  })
 
   // Release on-time check (for selected release card)
   const isLate =

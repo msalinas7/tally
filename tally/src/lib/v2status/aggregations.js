@@ -106,6 +106,28 @@ export function computeProgress(tasks) {
 }
 
 /**
+ * Groups tasks by assigned engineer and computes progress for each.
+ * Tasks with no assignee are grouped under '(Unassigned)'.
+ *
+ * @param {import('../queries/v2status').Task[]} tasks
+ * @returns {Array<{ engineer: string, engineerFirst: string, pct: number, complete: number, total: number, buckets: Object, tasks: Task[] }>}
+ */
+export function groupByEngineer(tasks) {
+  const map = new Map()
+  for (const t of tasks) {
+    const key = t.engineer ?? '(Unassigned)'
+    if (!map.has(key)) map.set(key, { engineer: key, engineerFirst: t.engineerFirst ?? key, tasks: [] })
+    map.get(key).tasks.push(t)
+  }
+  return [...map.entries()]
+    .map(([, entry]) => ({
+      ...entry,
+      ...computeProgress(entry.tasks),
+    }))
+    .sort((a, b) => b.pct - a.pct)
+}
+
+/**
  * Groups tasks by milestone and computes progress for each.
  * Tasks with no milestone are placed in an '(No milestone)' bucket.
  *
