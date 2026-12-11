@@ -13,6 +13,7 @@ import PlanningConfig from './pages/PlanningConfig'
 import DependencyManager from './pages/DependencyManager'
 import CycleTime from './pages/CycleTime'
 import RiskIssues from './pages/RiskIssues'
+import OpCosts from './pages/OpCosts'
 
 export default function App() {
   return (
@@ -33,6 +34,7 @@ export default function App() {
             <Route path="/dependencies" element={<DependencyManager />} />
             <Route path="/analytics" element={<CycleTime />} />
             <Route path="/risks" element={<RiskIssues />} />
+            <Route path="/op-costs" element={<OpCosts />} />
           </Route>
         </Routes>
       </AuthGuard>

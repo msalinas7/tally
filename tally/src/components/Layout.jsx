@@ -19,6 +19,7 @@ const BACKLOG_GROUP = [
   { to: '/backlog',     label: 'Backlog' },
   { to: '/analytics',   label: 'Cycle Time' },
   { to: '/risks',       label: 'Risk & Issues' },
+  { to: '/op-costs',   label: 'Op Costs' },
   { to: '/dependencies', label: 'Dependencies',   adminOnly: true },
   { to: '/planning',    label: 'Planning Config',  adminOnly: true },
 ]
