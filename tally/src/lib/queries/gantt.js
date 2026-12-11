@@ -34,7 +34,7 @@ export async function fetchGanttData(releaseId, versionName) {
   if (msEpicIdSet.size > 0) {
     const { data } = await supabase
       .from('tasks')
-      .select('id, task_name, epic_id, estimate_sp, qa_review_sp, assigned_to_id, status, product_version')
+      .select('id, task_name, epic_id, estimate_sp, qa_review_sp, assigned_to_id, product_version')
       .in('epic_id', [...msEpicIdSet])
       .order('task_name')
     tasks = data ?? []
@@ -45,7 +45,7 @@ export async function fetchGanttData(releaseId, versionName) {
   if (versionName) {
     const { data: versionTasks } = await supabase
       .from('tasks')
-      .select('id, task_name, epic_id, estimate_sp, qa_review_sp, assigned_to_id, status, product_version')
+      .select('id, task_name, epic_id, estimate_sp, qa_review_sp, assigned_to_id, product_version')
       .eq('product_version', versionName)
       .order('task_name')
 
@@ -78,6 +78,22 @@ export async function fetchGanttData(releaseId, versionName) {
   const filteredHolidays = (holidays ?? []).filter(
     (h) => !h.release_id || h.release_id === releaseId,
   )
+
+  // Attach latest status from task_events to each task
+  if (tasks.length > 0) {
+    const taskIds = tasks.map((t) => t.id)
+    const { data: events } = await supabase
+      .from('task_events')
+      .select('task_id, status, received_at')
+      .in('task_id', taskIds)
+      .order('received_at', { ascending: false })
+
+    const latestStatus = {}
+    for (const ev of events ?? []) {
+      if (!latestStatus[ev.task_id]) latestStatus[ev.task_id] = ev.status
+    }
+    tasks = tasks.map((t) => ({ ...t, status: latestStatus[t.id] ?? null }))
+  }
 
   return {
     milestones: milestones ?? [],

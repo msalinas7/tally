@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, useMemo } from 'react'
+import { useEffect, useRef, useState, useMemo, useCallback } from 'react'
 import { fetchReleases, fetchPeople } from '../lib/queries/budget'
 import { fetchProjectSettings } from '../lib/queries/planning'
 import { fetchGanttData } from '../lib/queries/gantt'
@@ -483,8 +483,21 @@ function DepArrows({ rows, rowOffsets, deps, schedule, projectStart, totalH }) {
   )
 }
 
+// ── Gantt hover tooltip (portal) ──────────────────────────────────────────────
+function GanttTooltip({ text, x, y, visible }) {
+  if (!visible || !text) return null
+  return (
+    <div
+      className="fixed z-50 pointer-events-none px-2 py-1 rounded shadow-lg text-[11px] text-white whitespace-nowrap"
+      style={{ left: x + 12, top: y - 28, background: 'rgba(15,23,42,0.92)' }}
+    >
+      {text}
+    </div>
+  )
+}
+
 // ── Single Gantt row ───────────────────────────────────────────────────────────
-function GanttBarRow({ row, projectStart, totalDays }) {
+function GanttBarRow({ row, projectStart, totalDays, onHover }) {
   const { type, dates, color, item, rowH: rh = ROW_H } = row
   if (!dates) {
     return <div style={{ height: rh }} className="border-b border-slate-100" />
@@ -528,6 +541,9 @@ function GanttBarRow({ row, projectStart, totalDays }) {
   const totalSP     = (item.estimate_sp ?? 0) + (item.qa_review_sp ?? 0)
   const barH        = 20
   const INDENT      = 12  // visual nesting under epic
+  // Use durationDays from the schedule (working days only, respects estMode) so bar
+  // width matches SP-derived duration exactly — calendar gaps from weekends are excluded.
+  const taskWidth   = Math.max(barH, (dates.durationDays ?? 1) * COL_W)
 
   return (
     <div className="relative border-b border-slate-100" style={{ height: rh, background: 'rgba(241,245,249,0.4)' }}>
@@ -537,15 +553,16 @@ function GanttBarRow({ row, projectStart, totalDays }) {
           left:    left + INDENT,
           top:     '50%',
           transform: 'translateY(-50%)',
-          width:   Math.max(barH, width),
+          width:   taskWidth,
           height:  barH,
           background: barColor,
           opacity: statusColor ? 1 : 0.65,
         }}
-        title={`${item.task_name}${item.status ? ` · ${item.status}` : ''}${totalSP ? ` · ${totalSP} SP` : ''}`}
+        onMouseMove={(e) => onHover?.(`${item.task_name}${item.status ? ` · ${item.status}` : ''}${totalSP ? ` · ${totalSP} SP` : ''}${dates.durationDays ? ` · ${dates.durationDays}d` : ''}`, e.clientX, e.clientY)}
+        onMouseLeave={() => onHover?.(null)}
       >
         <span className="text-[10px] text-white font-medium truncate leading-none">{item.task_name}</span>
-        {totalSP > 0 && width > 70 && (
+        {totalSP > 0 && taskWidth > 70 && (
           <span className="text-[9px] text-white/70 shrink-0 ml-1">{totalSP}sp</span>
         )}
       </div>
@@ -627,6 +644,11 @@ export default function DeliveryMetrics() {
   const [expandedEpics,  setExpandedEpics]  = useState(new Set())
   const [filterPid,      setFilterPid]      = useState(null)
   const [estMode,        setEstMode]        = useState('expected') // 'optimistic'|'expected'|'pessimistic'
+  const [tooltip,        setTooltip]        = useState({ text: null, x: 0, y: 0 })
+
+  const handleBarHover = useCallback((text, x, y) => {
+    setTooltip({ text: text ?? null, x: x ?? 0, y: y ?? 0 })
+  }, [])
 
   const barsScrollRef = useRef(null)
   const sidebarRef    = useRef(null)
@@ -675,23 +697,29 @@ export default function DeliveryMetrics() {
 
   const schedule = useMemo(() => {
     if (!ganttData) return null
+    const versionTasks = selectedRelease?.version_name
+      ? ganttData.tasks.filter((t) => t.product_version === selectedRelease.version_name)
+      : ganttData.tasks
     // Pass settings even if null — buildSchedule has fallbacks for every field
-    return buildSchedule({ settings: settings ?? {}, ...ganttData, estMode })
-  }, [settings, ganttData, estMode])
+    return buildSchedule({ settings: settings ?? {}, ...ganttData, tasks: versionTasks, estMode })
+  }, [settings, ganttData, selectedRelease, estMode])
 
   const rows = useMemo(() => {
     if (!ganttData || !schedule) return []
+    const versionTasks = selectedRelease?.version_name
+      ? ganttData.tasks.filter((t) => t.product_version === selectedRelease.version_name)
+      : ganttData.tasks
     return buildRows({
       milestones:    ganttData.milestones,
       epics:         ganttData.epics,
-      tasks:         ganttData.tasks,
+      tasks:         versionTasks,
       schedule,
       expandedMs,
       expandedEpics,
       filterPid,
       peopleMap,
     })
-  }, [ganttData, schedule, expandedMs, expandedEpics, filterPid, peopleMap])
+  }, [ganttData, schedule, selectedRelease, expandedMs, expandedEpics, filterPid, peopleMap])
 
   // Scroll bars panel to show today (or project start) when chart loads
   useEffect(() => {
@@ -740,6 +768,7 @@ export default function DeliveryMetrics() {
 
   return (
     <div className="flex flex-col h-full" style={{ minHeight: 0 }}>
+      <GanttTooltip text={tooltip.text} x={tooltip.x} y={tooltip.y} visible={!!tooltip.text} />
       {/* ── Top bar ── */}
       <div className="flex flex-wrap items-center gap-3 mb-4">
         <div className="flex-1">
@@ -880,7 +909,7 @@ export default function DeliveryMetrics() {
                     className="absolute w-full"
                     style={{ top: rowOffsets[rowI], height: row.rowH ?? ROW_H }}
                   >
-                    <GanttBarRow row={row} projectStart={projectStart} totalDays={totalDays} />
+                    <GanttBarRow row={row} projectStart={projectStart} totalDays={totalDays} onHover={handleBarHover} />
                   </div>
                 ))}
 
